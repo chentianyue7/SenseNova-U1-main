@@ -7,6 +7,7 @@ and examples/editing/inference.py, and exposes:
 * POST /v1/chat/completions  — compatible with examples/serving/client.py for
   t2i and it2i (image editing). interleave streaming and VQA are not implemented.
 * POST /v1/images/generations and POST /v1/images/edits — simpler JSON/form APIs.
+  Generated images are saved on local disk and returned as HTTP URLs under /files/.
 
 Run this on a Linux CUDA server, not on macOS. One process uses one GPU; start
 additional replicas with CUDA_VISIBLE_DEVICES and different --port values.
@@ -20,6 +21,7 @@ import base64
 import importlib.util
 import io
 import os
+import re
 import sys
 import time
 import uuid
@@ -46,6 +48,17 @@ DEFAULT_SERVER_VRAM_MODE = os.environ.get("SENSENOVA_U1_VRAM_MODE", "fast")
 DEFAULT_ATTN_BACKEND = os.environ.get("SENSENOVA_U1_ATTN_BACKEND", "auto")
 DEFAULT_DEVICE = os.environ.get("SENSENOVA_U1_DEVICE", "")
 DEFAULT_MODEL_NAME = os.environ.get("SENSENOVA_U1_MODEL_NAME", "sensenova-u1")
+DEFAULT_OUTPUT_DIR = os.environ.get(
+    "SENSENOVA_U1_OUTPUT_DIR",
+    str(REPO_ROOT / "outputs" / "serving"),
+)
+DEFAULT_PUBLIC_BASE_URL = (
+    os.environ.get("PUBLIC_BASE_URL")
+    or os.environ.get("SENSENOVA_U1_PUBLIC_BASE_URL")
+    or ""
+)
+FILES_ROUTE_PREFIX = "/files"
+_SAFE_FILENAME = re.compile(r"^[0-9a-fA-F]{8,64}\.(png|jpg|jpeg|webp)$")
 
 SIZE_PRESET_TO_BUCKET = {
     "1k": "1m",
@@ -135,6 +148,23 @@ def _parse_args() -> argparse.Namespace:
         default=DEFAULT_MODEL_NAME,
         help="Model id returned by the API and accepted by examples/serving/client.py.",
     )
+    parser.add_argument(
+        "--output_dir",
+        default=DEFAULT_OUTPUT_DIR,
+        help=(
+            "Directory for generated images served at /files/<id>.png. "
+            "Default: <repo>/outputs/serving (already gitignored)."
+        ),
+    )
+    parser.add_argument(
+        "--public_base_url",
+        default=DEFAULT_PUBLIC_BASE_URL or None,
+        help=(
+            "Public origin used in returned image URLs, e.g. http://8.152.159.194:8003. "
+            "If omitted, the URL is derived from the incoming request Host header. "
+            "Can also be set with PUBLIC_BASE_URL or SENSENOVA_U1_PUBLIC_BASE_URL."
+        ),
+    )
     add_offload_args(parser)
 
     parser.set_defaults(vram_mode=DEFAULT_SERVER_VRAM_MODE)
@@ -148,18 +178,82 @@ def _parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _image_to_data_url(image, image_type: str = "png") -> str:
-    fmt = "JPEG" if image_type.lower() in {"jpg", "jpeg"} else image_type.upper()
-    mime = "image/jpeg" if fmt == "JPEG" else f"image/{image_type.lower()}"
-    if fmt == "JPEG" and image.mode != "RGB":
+def _normalize_image_type(image_type: str) -> tuple[str, str, str]:
+    """Return ``(pil_format, mime, file_extension)``."""
+    token = (image_type or "png").strip().lower()
+    if token in {"jpg", "jpeg"}:
+        return "JPEG", "image/jpeg", "jpg"
+    if token == "webp":
+        return "WEBP", "image/webp", "webp"
+    return "PNG", "image/png", "png"
+
+
+def _encode_image_bytes(image, image_type: str = "png") -> tuple[bytes, str, str]:
+    fmt, mime, ext = _normalize_image_type(image_type)
+    if fmt == "JPEG" and getattr(image, "mode", "RGB") != "RGB":
         image = image.convert("RGB")
     buf = io.BytesIO()
     save_kwargs: dict[str, Any] = {}
     if fmt == "JPEG":
         save_kwargs["quality"] = 95
     image.save(buf, format=fmt, **save_kwargs)
-    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return buf.getvalue(), mime, ext
+
+
+def _image_to_data_url(image, image_type: str = "png") -> str:
+    raw, mime, _ext = _encode_image_bytes(image, image_type)
+    b64 = base64.b64encode(raw).decode("ascii")
     return f"data:{mime};base64,{b64}"
+
+
+def _persist_images(output_dir: Path, images: list[Any], image_type: str = "png") -> list[dict[str, str]]:
+    """Write generated images to ``output_dir`` and return file metadata."""
+    _fmt, _mime, ext = _normalize_image_type(image_type)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    saved: list[dict[str, str]] = []
+    for image in images:
+        filename = f"{uuid.uuid4().hex}.{ext}"
+        path = output_dir / filename
+        path.write_bytes(_encode_image_bytes(image, image_type)[0])
+        saved.append({"filename": filename, "path": str(path)})
+    return saved
+
+
+def _request_base_url(request: Any, public_base_url: str = "") -> str:
+    """Build the public origin, preferring an explicit override then the request Host."""
+    if public_base_url:
+        return str(public_base_url).rstrip("/")
+    proto = request.headers.get("x-forwarded-proto")
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host")
+    if host:
+        scheme = proto or request.url.scheme or "http"
+        if "," in scheme:
+            scheme = scheme.split(",", 1)[0].strip()
+        if "," in host:
+            host = host.split(",", 1)[0].strip()
+        return f"{scheme}://{host}".rstrip("/")
+    return str(request.base_url).rstrip("/")
+
+
+def _file_urls(result: dict[str, Any], request: Any, public_base_url: str = "") -> list[str]:
+    base = _request_base_url(request, public_base_url)
+    return [f"{base}{FILES_ROUTE_PREFIX}/{item['filename']}" for item in result.get("files") or []]
+
+
+def _want_base64(params: dict[str, Any] | None, request: Any = None) -> bool:
+    if params and _as_bool(params.get("return_base64"), False):
+        return True
+    if request is not None and _as_bool(request.query_params.get("return_base64"), False):
+        return True
+    return False
+
+
+def _b64_json_from_files(result: dict[str, Any]) -> list[str]:
+    encoded: list[str] = []
+    for item in result.get("files") or []:
+        raw = Path(item["path"]).read_bytes()
+        encoded.append(base64.b64encode(raw).decode("ascii"))
+    return encoded
 
 
 def _decode_image(value: str):
@@ -250,6 +344,9 @@ class SenseNovaServer:
         self.lora_file = resolve_lora_weight_path(args.lora_path, args.lora_name, missing_default_ok=not args.lora_name)
         self.default_num_steps = inferred_turbo_steps(self.lora_file) or 50
         self.lock = asyncio.Lock()
+        self.output_dir = Path(args.output_dir).expanduser().resolve()
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.public_base_url = (args.public_base_url or "").strip().rstrip("/")
 
         os.environ.setdefault("HF_HUB_OFFLINE", "1")
         os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
@@ -297,7 +394,8 @@ class SenseNovaServer:
 
         print(
             f"[serving] ready. default num_steps={self.default_num_steps} "
-            f"lora={'on' if self.lora_file else 'base model only'}"
+            f"lora={'on' if self.lora_file else 'base model only'} "
+            f"output_dir={self.output_dir}"
         )
 
     def _num_steps(self, params: dict[str, Any]) -> int:
@@ -328,9 +426,11 @@ class SenseNovaServer:
             cfg_batching=not _as_bool(params.get("no_cfg_batching"), False),
         )
         image_type = str(params.get("image_type", "png"))
+        saved = _persist_images(self.output_dir, images, image_type)
         return {
             "images": images,
-            "data_urls": [_image_to_data_url(img, image_type) for img in images],
+            "files": saved,
+            "image_type": image_type,
             "width": width,
             "height": height,
             "seed": seed,
@@ -384,9 +484,11 @@ class SenseNovaServer:
             seed=seed,
         )
         image_type = str(params.get("image_type", "png"))
+        saved = _persist_images(self.output_dir, images, image_type)
         return {
             "images": images,
-            "data_urls": [_image_to_data_url(img, image_type) for img in images],
+            "files": saved,
+            "image_type": image_type,
             "width": out_w,
             "height": out_h,
             "seed": seed,
@@ -411,9 +513,16 @@ def _merge_params(*sources: dict[str, Any] | None) -> dict[str, Any]:
     return merged
 
 
-def _chat_response(model_name: str, result: dict[str, Any]) -> dict[str, Any]:
+def _chat_response(
+    model_name: str,
+    result: dict[str, Any],
+    request: Any,
+    public_base_url: str = "",
+    params: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     content = result.get("think") or ""
-    return {
+    urls = _file_urls(result, request, public_base_url)
+    body = {
         "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
         "object": "chat.completion",
         "created": int(time.time()),
@@ -425,20 +534,26 @@ def _chat_response(model_name: str, result: dict[str, Any]) -> dict[str, Any]:
                 "message": {
                     "role": "assistant",
                     "content": content,
-                    "images": [{"type": "image_url", "image_url": {"url": url}} for url in result["data_urls"]],
+                    "images": [{"type": "image_url", "image_url": {"url": url}} for url in urls],
                 },
             }
         ],
         "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        "url": urls[0] if urls else "",
+        "urls": urls,
         "width": result["width"],
         "height": result["height"],
         "seed": result["seed"],
     }
+    if _want_base64(None, request):
+        body["b64_json"] = _b64_json_from_files(result)
+    return body
 
 
-def _sse_response(model_name: str, result: dict[str, Any]):
+def _sse_response(model_name: str, result: dict[str, Any], request: Any, public_base_url: str = ""):
     from fastapi.responses import StreamingResponse
 
+    urls = _file_urls(result, request, public_base_url)
     payload = {
         "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
         "object": "chat.completion.chunk",
@@ -451,10 +566,12 @@ def _sse_response(model_name: str, result: dict[str, Any]):
                 "delta": {
                     "role": "assistant",
                     "content": result.get("think") or "",
-                    "images": [{"type": "image_url", "image_url": {"url": url}} for url in result["data_urls"]],
+                    "images": [{"type": "image_url", "image_url": {"url": url}} for url in urls],
                 },
             }
         ],
+        "url": urls[0] if urls else "",
+        "urls": urls,
     }
 
     async def events():
@@ -466,15 +583,25 @@ def _sse_response(model_name: str, result: dict[str, Any]):
     return StreamingResponse(events(), media_type="text/event-stream")
 
 
-def _simple_response(result: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "images": result["data_urls"],
-        "b64_json": [url.split(",", 1)[1] for url in result["data_urls"]],
+def _simple_response(
+    result: dict[str, Any],
+    request: Any,
+    public_base_url: str = "",
+    include_base64: bool = False,
+) -> dict[str, Any]:
+    urls = _file_urls(result, request, public_base_url)
+    body: dict[str, Any] = {
+        "url": urls[0] if urls else "",
+        "urls": urls,
+        "images": urls,
         "width": result["width"],
         "height": result["height"],
         "seed": result["seed"],
         "think": result.get("think") or "",
     }
+    if include_base64:
+        body["b64_json"] = _b64_json_from_files(result)
+    return body
 
 
 def build_app(engine: SenseNovaServer):
@@ -502,6 +629,8 @@ def build_app(engine: SenseNovaServer):
             "attn_backend": engine.args.attn_backend,
             "device": engine.args.device,
             "default_num_steps": engine.default_num_steps,
+            "output_dir": str(engine.output_dir),
+            "public_base_url": engine.public_base_url or None,
             "backend": "official-python-inference",
         }
 
@@ -522,15 +651,36 @@ def build_app(engine: SenseNovaServer):
             files = []
         return {"lora_path": directory, "loaded": engine.lora_file, "available": files}
 
+    @app.get(f"{FILES_ROUTE_PREFIX}/{{filename}}")
+    async def get_saved_file(filename: str):
+        from fastapi.responses import FileResponse
+
+        if not _SAFE_FILENAME.match(filename):
+            raise HTTPException(status_code=404, detail="File not found")
+        path = (engine.output_dir / filename).resolve()
+        try:
+            path.relative_to(engine.output_dir.resolve())
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail="File not found") from exc
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="File not found")
+        media_types = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+        return FileResponse(path, media_type=media_types.get(path.suffix.lower(), "application/octet-stream"))
+
     @app.post("/v1/images/generations")
-    async def images_generations(body: dict[str, Any]) -> dict[str, Any]:
+    async def images_generations(request: Request, body: dict[str, Any]) -> dict[str, Any]:
         prompt = body.get("prompt") or ""
         async with engine.lock:
             try:
                 result = await asyncio.to_thread(engine.generate_t2i, prompt, body)
             except Exception as exc:
                 raise _http_error(exc, 400 if isinstance(exc, ValueError) else 500) from exc
-        return _simple_response(result)
+        return _simple_response(
+            result,
+            request,
+            engine.public_base_url,
+            include_base64=_want_base64(body, request),
+        )
 
     @app.post("/v1/images/edits")
     async def images_edits(request: Request):
@@ -576,10 +726,15 @@ def build_app(engine: SenseNovaServer):
                 result = await asyncio.to_thread(engine.generate_edit, str(prompt_value), image_values, params)
             except Exception as exc:
                 raise HTTPException(status_code=400 if isinstance(exc, ValueError) else 500, detail=str(exc)) from exc
-        return _simple_response(result)
+        return _simple_response(
+            result,
+            request,
+            engine.public_base_url,
+            include_base64=_want_base64(params, request),
+        )
 
     @app.post("/v1/chat/completions")
-    async def chat_completions(body: dict[str, Any]):
+    async def chat_completions(request: Request, body: dict[str, Any]):
         messages = body.get("messages") or []
         prompt, image_values = _extract_user_turn(messages)
         params = _merge_params(body.get("image_config"), body)
@@ -613,8 +768,8 @@ def build_app(engine: SenseNovaServer):
                 raise HTTPException(status_code=400 if isinstance(exc, ValueError) else 500, detail=str(exc)) from exc
 
         if stream:
-            return _sse_response(engine.model_name, result)
-        return _chat_response(engine.model_name, result)
+            return _sse_response(engine.model_name, result, request, engine.public_base_url)
+        return _chat_response(engine.model_name, result, request, engine.public_base_url, body)
 
     return app
 
@@ -633,7 +788,10 @@ def main() -> None:
 
     engine = SenseNovaServer(args)
     app = build_app(engine)
-    print(f"[serving] listening on http://{args.host}:{args.port}/v1")
+    print(
+        f"[serving] listening on http://{args.host}:{args.port}/v1 ; "
+        f"saved images at http://<host>:{args.port}{FILES_ROUTE_PREFIX}/<id>.png"
+    )
     uvicorn.run(app, host=args.host, port=args.port, workers=1, log_level="info")
 
 

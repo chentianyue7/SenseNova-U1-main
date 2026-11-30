@@ -170,6 +170,20 @@ def local_image_to_data_url(path: str) -> str:
     return f"data:{mime};base64,{data}"
 
 
+def _extension_from_image_url(image_url: str, default: str = "png") -> str:
+    if image_url.startswith("data:image/jpeg") or image_url.startswith("data:image/jpg"):
+        return "jpg"
+    if image_url.startswith("data:image/webp"):
+        return "webp"
+    if image_url.startswith("data:image/png"):
+        return "png"
+    path = image_url.split("?", 1)[0].rstrip("/")
+    suffix = Path(path).suffix.lower().lstrip(".")
+    if suffix in {"png", "jpg", "jpeg", "webp"}:
+        return "jpg" if suffix == "jpeg" else suffix
+    return default
+
+
 def save_data_url_to_file(data_url: str, path: Path) -> None:
     matched = re.match(r"data:image/(?P<subtype>[\w+.-]+);base64,(?P<b64>.+)", data_url, re.DOTALL)
     if not matched:
@@ -179,20 +193,46 @@ def save_data_url_to_file(data_url: str, path: Path) -> None:
     print(f"[saved] {path} ({len(raw)} bytes)")
 
 
-def save_images_from_message(message: dict[str, Any], out_dir: Path, prefix: str) -> None:
-    images = message.get("images") or []
-    for idx, item in enumerate(images):
+def save_http_url_to_file(image_url: str, path: Path) -> None:
+    response = requests.get(image_url, timeout=120)
+    response.raise_for_status()
+    path.write_bytes(response.content)
+    print(f"[saved] {path} ({len(response.content)} bytes) from {image_url}")
+
+
+def save_image_url_to_file(image_url: str, path: Path) -> None:
+    if image_url.startswith("data:image/"):
+        save_data_url_to_file(image_url, path)
+        return
+    if image_url.startswith("http://") or image_url.startswith("https://"):
+        save_http_url_to_file(image_url, path)
+        return
+    raise ValueError(f"unsupported image url: {image_url[:120]}...")
+
+
+def iter_message_image_urls(message: dict[str, Any]) -> list[str]:
+    urls: list[str] = []
+    for item in message.get("images") or []:
+        if isinstance(item, str) and item:
+            urls.append(item)
+            continue
         if not isinstance(item, dict):
             continue
-        image_url = (item.get("image_url") or {}).get("url", "")
-        if not image_url.startswith("data:image/"):
-            continue
-        ext = "png"
-        if image_url.startswith("data:image/jpeg") or image_url.startswith("data:image/jpg"):
-            ext = "jpg"
-        elif image_url.startswith("data:image/webp"):
-            ext = "webp"
-        save_data_url_to_file(image_url, out_dir / f"{prefix}_{idx}.{ext}")
+        image_url = (item.get("image_url") or {}).get("url") or item.get("url") or ""
+        if image_url:
+            urls.append(str(image_url))
+    return urls
+
+
+def save_images_from_message(message: dict[str, Any], out_dir: Path, prefix: str) -> None:
+    urls = iter_message_image_urls(message)
+    if not urls:
+        print("[warn] no images found in the response message")
+        return
+    for idx, image_url in enumerate(urls):
+        print(f"[url] {image_url}")
+        ext = _extension_from_image_url(image_url)
+        save_image_url_to_file(image_url, out_dir / f"{prefix}_{idx}.{ext}")
 
 
 def build_client(base_url: str, api_key: str) -> tuple[str, dict[str, str]]:
@@ -324,11 +364,17 @@ def run_interleave_stream(args: argparse.Namespace, out_dir: Path, timestamp: st
             print(content, end="", flush=True)
 
         for image_item in delta.get("images") or []:
-            image_url = (image_item.get("image_url") or {}).get("url", "")
-            if image_url.startswith("data:image/"):
-                out_file = out_dir / f"{timestamp}_interleave_stream_{image_idx}.png"
-                save_data_url_to_file(image_url, out_file)
-                image_idx += 1
+            if isinstance(image_item, str):
+                image_url = image_item
+            else:
+                image_url = (image_item.get("image_url") or {}).get("url", "") if isinstance(image_item, dict) else ""
+            if not image_url:
+                continue
+            print(f"[url] {image_url}")
+            ext = _extension_from_image_url(image_url)
+            out_file = out_dir / f"{timestamp}_interleave_stream_{image_idx}.{ext}"
+            save_image_url_to_file(image_url, out_file)
+            image_idx += 1
 
     print("\n\n--- stream complete ---")
     final_text = "".join(text_chunks)

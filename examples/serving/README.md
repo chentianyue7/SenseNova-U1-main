@@ -54,6 +54,16 @@ CUDA_VISIBLE_DEVICES=0 python examples/serving/server.py \
   --device cuda
 ```
 
+生成结果默认写到仓库里的 `outputs/serving/`（该目录已被 git 忽略），并在 JSON 里返回可直接打开的图片 URL。如果客户端看到的 Host 不是你希望对外公布的地址，可显式指定：
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python examples/serving/server.py \
+  --port 8003 \
+  --public_base_url http://8.152.159.194:8003
+```
+
+也可用环境变量 `PUBLIC_BASE_URL` 或 `SENSENOVA_U1_PUBLIC_BASE_URL`。保存目录可用 `--output_dir` 或 `SENSENOVA_U1_OUTPUT_DIR` 覆盖。
+
 - `--vram_mode`：本服务默认 `fast`（可用 `SENSENOVA_U1_VRAM_MODE` 覆盖）。官方库和 CLI 示例在省略该参数时仍是 `full`，在 A100 40GB 上（尤其是修图）容易偏紧。80GB 显卡可以显式加 `--vram_mode full`。
 - `--attn_backend`：默认 `auto`（能 import flash-attn 就用，否则回退 SDPA）。也可强制 `--attn_backend sdpa`。
 - 服务在进程内持有一份模型，推理请求串行执行。不要用多 worker。
@@ -85,12 +95,14 @@ curl http://127.0.0.1:8000/v1/loras
 
 ## 调用示例
 
-返回的图像都在 JSON 里，格式为 `data:image/...;base64,...`。下面把第一张图解码成文件，便于查看。把 `HOST` 换成服务器地址（从本机调用可用 `127.0.0.1`）。
+生成或修图完成后，服务会把图片存到服务器本地，并在 JSON 里返回可直接打开的 HTTP 地址，例如 `http://8.152.159.194:8003/files/<id>.png`。默认不再返回完整的 base64；如需兼容旧调用，可在请求体或查询参数里加 `"return_base64": true`。
+
+把 `HOST` 换成服务器地址（本机调试可用 `127.0.0.1:8000`）。
 
 ### 文生图（简化接口）
 
 ```bash
-HOST=127.0.0.1:8000
+HOST=8.152.159.194:8003
 
 curl -s http://$HOST/v1/images/generations \
   -H 'Content-Type: application/json' \
@@ -100,17 +112,27 @@ curl -s http://$HOST/v1/images/generations \
     "image_size": "2K",
     "num_steps": 50,
     "seed": 42
-  }' -o /tmp/t2i.json
+  }'
+```
 
-python - <<'PY'
-import json, base64, re
-from pathlib import Path
-data = json.loads(Path("/tmp/t2i.json").read_text())
-url = data["images"][0]
-b64 = re.sub(r"^data:image/[^;]+;base64,", "", url)
-Path("t2i.png").write_bytes(base64.b64decode(b64))
-print("saved t2i.png", "size=", data["width"], "x", data["height"])
-PY
+返回大致是：
+
+```json
+{
+  "url": "http://8.152.159.194:8003/files/3f2c1a9b8d7e6c5b4a3210fedcba9876.png",
+  "urls": ["http://8.152.159.194:8003/files/3f2c1a9b8d7e6c5b4a3210fedcba9876.png"],
+  "images": ["http://8.152.159.194:8003/files/3f2c1a9b8d7e6c5b4a3210fedcba9876.png"],
+  "width": 2048,
+  "height": 2048,
+  "seed": 42,
+  "think": ""
+}
+```
+
+把 `url` 粘到浏览器里即可查看图片，也可以再下载到本地：
+
+```bash
+curl -O http://8.152.159.194:8003/files/3f2c1a9b8d7e6c5b4a3210fedcba9876.png
 ```
 
 `image_size` 可用 `1K` / `1.5K` / `2K`，或官方 bucket 写法如 `4m`。也可用 `"width": 1024, "height": 1024` 指定像素（需为 32 的倍数）。`cfg_scale`、`timestep_shift`、`think` 等可选字段也可放在同一 JSON 里。
@@ -140,7 +162,7 @@ curl -s http://$HOST/v1/images/edits \
   -o /tmp/edit.json
 ```
 
-未指定宽高时，默认按官方编辑脚本：保留输入图宽高比，并把像素量归一到约 2048×2048。图像同样在 JSON 的 `images` 字段里以 base64 data URL 返回。
+未指定宽高时，默认按官方编辑脚本：保留输入图宽高比，并把像素量归一到约 2048×2048。返回格式与文生图相同：JSON 里的 `url` / `images` 是可直接打开的图片地址，而不是 base64。
 
 ### 使用官方 client.py（OpenAI 风格 `/v1/chat/completions`）
 
@@ -164,7 +186,7 @@ python examples/serving/client.py \
   --out-dir ./api_test_outputs
 ```
 
-client 会把返回的 data URL 存到 `--out-dir`。`--mode interleave` 与 `--mode vqa` 在本服务上会返回 501，请改用 `examples/interleave/inference.py` / `examples/vqa/inference.py`，或官方 LightLLM 栈。
+client 会读取返回的图片 URL（或旧版 data URL），并下载到 `--out-dir`。从另一台机器调用时，把 `--url` 改成服务器地址，例如 `--url http://8.152.159.194:8003/v1`。`--mode interleave` 与 `--mode vqa` 在本服务上会返回 501，请改用 `examples/interleave/inference.py` / `examples/vqa/inference.py`，或官方 LightLLM 栈。
 
 在 client 的请求体里，可通过 `image_config` 传 `num_steps`、`cfg_scale` 等字段（官方 client 默认不传步数，此时使用服务端默认值）。
 
@@ -204,5 +226,6 @@ python examples/t2i/inference.py \
 
 ## 说明与限制
 
+- 在服务器上 `git pull` 更新本改动后，需要重启 `examples/serving/server.py`，新的 URL 返回才会生效。
 - `sensenova_u1_5` 不在官方 wheel 的打包列表里；编辑脚本会 import 它。本服务启动时会把仓库的 `src/` 加入 `sys.path`，从源码树运行时一般可导入。若仍失败，请在仓库根目录运行，不要只依赖已安装的 wheel。
 - 本文件与 `server.py` 只是本地部署辅助，没有改官方推理内核。
