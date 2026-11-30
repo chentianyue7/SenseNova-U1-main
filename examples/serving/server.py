@@ -605,7 +605,14 @@ def _simple_response(
 
 
 def build_app(engine: SenseNovaServer):
-    from fastapi import FastAPI, HTTPException, Request
+    from fastapi import Body, FastAPI, HTTPException, Request
+    from fastapi.responses import FileResponse
+
+    # Endpoint annotations are evaluated in this module's globals because of
+    # `from __future__ import annotations`. Request/Body must be visible there,
+    # or FastAPI treats `request` as a required query parameter.
+    globals()["Request"] = Request
+    globals()["Body"] = Body
 
     app = FastAPI(
         title="SenseNova-U1 local Python inference server",
@@ -668,7 +675,7 @@ def build_app(engine: SenseNovaServer):
         return FileResponse(path, media_type=media_types.get(path.suffix.lower(), "application/octet-stream"))
 
     @app.post("/v1/images/generations")
-    async def images_generations(request: Request, body: dict[str, Any]) -> dict[str, Any]:
+    async def images_generations(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
         prompt = body.get("prompt") or ""
         async with engine.lock:
             try:
@@ -734,7 +741,7 @@ def build_app(engine: SenseNovaServer):
         )
 
     @app.post("/v1/chat/completions")
-    async def chat_completions(request: Request, body: dict[str, Any]):
+    async def chat_completions(request: Request, body: dict[str, Any] = Body(...)):
         messages = body.get("messages") or []
         prompt, image_values = _extract_user_turn(messages)
         params = _merge_params(body.get("image_config"), body)
