@@ -1,0 +1,6 @@
+# Extra deps for the local FastAPI helper in this directory.
+# Official package metadata / uv.lock are left unchanged; install with:
+#   uv pip install -r examples/serving/requirements.txt
+fastapi>=0.110
+uvicorn[standard]>=0.27
+python-multipart>=0.0.9
